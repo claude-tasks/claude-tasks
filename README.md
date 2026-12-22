@@ -6,6 +6,10 @@
 
 See what each session is doing, which one waits for you, and answer it from one window instead of hunting through terminals.
 
+[![tests](https://github.com/claude-tasks/claude-tasks/actions/workflows/test.yml/badge.svg)](https://github.com/claude-tasks/claude-tasks/actions/workflows/test.yml)
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)](#install)
+[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 [Install](#install) · [Features](#features) · [iPhone](#on-the-iphone) · [Privacy](#privacy) · [Українською](README.uk.md)
 
 <img src="docs/board.gif" width="420" alt="The Claude Tasks board on a Mac: steps tick off, a session asks for permission to push and gets a yes, a task finishes">

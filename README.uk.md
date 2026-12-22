@@ -6,6 +6,10 @@
 
 Видно, що робить кожна сесія і яка з них чекає на тебе. Відповісти можна з одного вікна, без пошуку потрібного терміналу.
 
+[![tests](https://github.com/claude-tasks/claude-tasks/actions/workflows/test.yml/badge.svg)](https://github.com/claude-tasks/claude-tasks/actions/workflows/test.yml)
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)](#встановлення)
+[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 [Встановлення](#встановлення) · [Можливості](#можливості) · [iPhone](#на-iphone) · [Приватність](#приватність) · [English](README.md)
 
 <img src="docs/board.gif" width="420" alt="Дошка Claude Tasks на Маку: кроки відмічаються, сесія просить дозволу на push і отримує «Yes», задача закінчується">
