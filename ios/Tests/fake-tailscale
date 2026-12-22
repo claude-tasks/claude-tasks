@@ -1,0 +1,42 @@
+#!/bin/sh
+# Stands in for the Tailscale CLI in ios/test.sh (CLAUDE_TASKS_TAILSCALE points here):
+# prints what `tailscale status --json` and `tailscale serve status --json` print.
+# FAKE_TAILSCALE picks the case: running (default), serve, stopped, fail, slow, and
+# orphan: it answers and exits, but leaves a process behind that keeps its output open.
+mode=${FAKE_TAILSCALE:-running}
+[ "$mode" = fail ] && { echo "failed to connect to local Tailscale service" >&2; exit 1; }
+[ "$mode" = slow ] && sleep 6
+[ "$mode" = orphan ] && sleep 6 &
+case "$*" in
+  "status --json")
+    state=Running
+    [ "$mode" = stopped ] && state=Stopped
+    cat <<JSON
+{
+  "Version": "1.78.1-t0000000-g0000000",
+  "TUN": true,
+  "BackendState": "$state",
+  "TailscaleIPs": ["fd7a:115c:a1e0::1234:5678", "100.101.102.103"],
+  "Self": {
+    "ID": "nXXXXXXXXXCNTRL",
+    "HostName": "Mac",
+    "DNSName": "Mac.tail1234.ts.net.",
+    "OS": "macOS",
+    "TailscaleIPs": ["fd7a:115c:a1e0::1234:5678", "100.101.102.103"],
+    "Online": true
+  },
+  "MagicDNSSuffix": "tail1234.ts.net",
+  "CurrentTailnet": {"Name": "someone@example.com", "MagicDNSSuffix": "tail1234.ts.net", "MagicDNSEnabled": true},
+  "Peer": {}
+}
+JSON
+    ;;
+  "serve status --json")
+    if [ "$mode" = serve ]; then
+      echo '{"TCP":{"443":{"HTTPS":true}},"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8787"}}}}}'
+    else
+      echo '{}'
+    fi
+    ;;
+  *) echo "unknown command: $*" >&2; exit 1 ;;
+esac

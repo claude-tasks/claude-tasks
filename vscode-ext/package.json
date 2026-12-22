@@ -1,0 +1,23 @@
+{
+  "name": "claude-tasks-bridge",
+  "displayName": "Claude Tasks Bridge",
+  "description": "Lets the Claude Tasks app find, show, start and talk to Claude Code terminals.",
+  "publisher": "local",
+  "version": "1.1.0",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "claudeTasks.openApp",
+        "title": "Claude Tasks: Open the app"
+      }
+    ]
+  }
+}

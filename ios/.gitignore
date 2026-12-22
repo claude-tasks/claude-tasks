@@ -1,0 +1,4 @@
+.build/
+local.env
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/

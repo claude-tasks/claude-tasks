@@ -1,0 +1,100 @@
+#!/usr/bin/python3 -IS
+"""Claude Tasks status line: Claude Code runs it with the session's status JSON
+on stdin (see bin/ct-setup for the settings entry):
+
+  LC_ALL=en_US.UTF-8 /usr/bin/python3 -I -S <code dir>/bin/statusline
+
+It saves that JSON as <data dir>/statusline/<session id>.json, where the app
+reads the session's name, cost, model and context, and prints one short line
+for Claude Code to show. It never fails loudly.
+"""
+import sys
+import posix
+
+
+def use_bytecode_cache():
+    """See hook.py: the python3 macOS ships compiles json and os on every run."""
+    env = posix.environ
+    if env.get(b"CLAUDE_TASKS_HOME"):
+        d = env[b"CLAUDE_TASKS_HOME"] + b"/.pycache"
+    else:
+        d = env.get(b"HOME", b"") + b"/Library/Caches/claude-tasks/pycache"
+    if d.startswith(b"/"):
+        sys.pycache_prefix = d.decode("utf-8", "surrogateescape")
+        sys.dont_write_bytecode = False
+
+
+use_bytecode_cache()
+
+import json  # noqa: E402  (after the cache is set up)
+import os  # noqa: E402
+
+BASE = os.environ.get("CLAUDE_TASKS_HOME") or os.path.expanduser("~/.claude-tasks")
+
+
+def save(data):
+    sid = "".join(ch for ch in str(data.get("session_id") or "") if ch.isascii() and (ch.isalnum() or ch in "_-"))
+    if not sid:
+        return
+    d = os.path.join(BASE, "statusline")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, sid + ".json")
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", errors="replace") as f:
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def line(data):
+    """For example: Opus · my-site · 8% context · $0.42"""
+    parts = []
+    model = data.get("model") or {}
+    name = model.get("display_name") if isinstance(model, dict) else None
+    if name:
+        parts.append(str(name))
+    ws = data.get("workspace") or {}
+    folder = (ws.get("current_dir") if isinstance(ws, dict) else None) or data.get("cwd")
+    if folder:
+        parts.append(os.path.basename(str(folder).rstrip("/")) or str(folder))
+    ctx = data.get("context_window") or {}
+    if isinstance(ctx, dict):
+        pct = ctx.get("used_percentage")
+        if pct is None and ctx.get("total_input_tokens") and ctx.get("context_window_size"):
+            pct = 100.0 * ctx["total_input_tokens"] / ctx["context_window_size"]
+        if isinstance(pct, (int, float)):
+            parts.append("%d%% context" % round(pct))
+    cost = (data.get("cost") or {}).get("total_cost_usd") if isinstance(data.get("cost"), dict) else None
+    if isinstance(cost, (int, float)) and cost > 0:
+        parts.append("$%.2f" % cost)
+    return " · ".join(parts) or "Claude Tasks"
+
+
+def main():
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        print("Claude Tasks")
+        return
+    try:
+        save(data)
+    except Exception:
+        pass
+    print(line(data))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)

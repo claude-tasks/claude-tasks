@@ -1,0 +1,145 @@
+/* Claude Tasks on the iPhone. The Mac server (app/remote.swift) links this file only
+   into the page it serves to the phone; the window on the Mac never loads it. The Mac
+   layout is a 600 px design zoomed to the window; here the page is the phone's own
+   width, so the card is rearranged: the time and tokens go under the title, the text
+   box gets its own row, and the buttons under it are big enough for a thumb. Inputs are
+   16 px so Safari does not zoom in when one is tapped. */
+
+html:has(body.remote) { background: #17181c; }
+body.remote {
+  border: 0; border-radius: 0; box-shadow: none; -webkit-tap-highlight-color: transparent;
+  background:
+    radial-gradient(90% 40% at 100% 105%, rgba(240, 138, 63, 0.10), transparent 70%),
+    linear-gradient(180deg, #24262c 0%, #1c1d22 55%, #17181c 100%);
+}
+body.remote #app {
+  padding: calc(env(safe-area-inset-top) + 8px) 8px calc(env(safe-area-inset-bottom) + 8px);
+}
+
+/* header */
+body.remote .head { height: 50px; padding: 0 8px 0 12px; gap: 8px; }
+body.remote .logo { width: 28px; height: 28px; margin-right: 2px; }
+body.remote .brand { font-size: 20px; }
+body.remote .hbtn { width: 38px; height: 38px; }
+body.remote .hbtn + .hbtn { margin-left: 2px; }
+body.remote .lang { width: 30px; height: 30px; margin-right: 2px; }
+
+/* chips: one row that scrolls sideways */
+body.remote .chips { margin: 10px -8px 0; padding: 0 8px; gap: 7px; overflow-x: auto; scrollbar-width: none; }
+body.remote .chips::-webkit-scrollbar { display: none; }
+body.remote .chip { flex: none; height: 38px; padding: 0 13px; gap: 8px; font-size: 13.5px; }
+body.remote .chip svg.i { width: 17px; height: 17px; }
+
+/* list */
+body.remote .list { margin-top: 12px; padding: 0 0 8px; gap: 10px; -webkit-overflow-scrolling: touch; }
+body.remote .list.panel { margin-top: 12px; }
+
+/* card: icon on the left, title, then time and tokens on their own line */
+body.remote .top { flex-wrap: wrap; align-items: flex-start; padding: 11px 44px 9px 0; min-height: 0; }
+body.remote .k-running .top { padding-top: 11px; padding-bottom: 4px; }
+body.remote .ic, body.remote .k-running .ic { top: 12px; left: 12px; transform: none; width: 32px; height: 32px; }
+body.remote .ring { width: 32px; height: 32px; }
+body.remote .ring svg.i, body.remote .k-running .ring svg.i { width: 16px; height: 16px; }
+body.remote .k-needs .ic svg.i { width: 28px; height: 28px; }
+body.remote .body { margin-left: 56px; padding-right: 0; flex: 1 1 100%; }
+body.remote .title { height: 21px; }
+body.remote .title .t { font-size: 16px; }
+body.remote .title input { font-size: 16px; }
+body.remote .pen { display: none; }
+body.remote .sub { font-size: 13px; }
+body.remote .side { flex: 1 1 100%; margin: 6px 0 0 56px; min-width: 0; }
+body.remote .meta, body.remote .meta.one, body.remote .k-completed .meta {
+  width: auto; flex-direction: row; flex-wrap: wrap; gap: 4px 16px; padding-left: 0; font-size: 13px; }
+body.remote .meta::before { display: none; }
+body.remote .meta div, body.remote .meta.one div { height: 20px; gap: 6px; }
+body.remote .meta svg.i { width: 15px; height: 15px; }
+/* the "…" menu and the folder button sit in the card's top right corner */
+body.remote .more { position: absolute; right: 8px; top: 8px; width: 32px; height: 32px; margin: 0; }
+body.remote .sq { position: absolute; right: 8px; top: 9px; width: 32px; height: 32px; margin: 0; }
+body.remote .act { height: 32px; padding: 0 12px 0 14px; font-size: 14.5px; }
+body.remote .bar { height: 24px; padding: 0 12px 4px 56px; }
+body.remote .pct { width: 44px; font-size: 13px; }
+
+/* below the top, the card uses its full width */
+body.remote .plan { padding: 0 12px 10px 14px; }
+body.remote .reply { padding: 0 12px 10px 14px; }
+body.remote .rbody { max-height: 260px; font-size: 13px; -webkit-overflow-scrolling: touch; }
+body.remote .rbody code, body.remote .rbody pre { font-size: 12px; }
+body.remote .rbody table { font-size: 12.5px; }
+body.remote .dec { margin: 0 12px 10px 14px; }
+body.remote .db { height: 34px; font-size: 14px; padding: 0 13px; }
+body.remote .ctrl { flex-wrap: wrap; gap: 8px; padding: 2px 12px 12px 14px; }
+body.remote .ctrl .say { flex: 1 1 100%; height: 42px; font-size: 16px; border-radius: 11px; }
+body.remote .cb { flex: 1 1 0; width: auto; height: 42px; border-radius: 11px; }
+body.remote .cb svg.i { width: 18px; height: 18px; }
+body.remote .cb.mic svg.i { width: 19px; height: 19px; }
+body.remote .cb.confirm { flex: 1 1 0; }
+/* the text box keeps its own row; the "+" leads the buttons under it */
+body.remote .ctrl .say { order: -1; }
+body.remote .cb.attach svg.i { width: 19px; height: 19px; }
+body.remote .att { padding: 0 12px 8px 14px; gap: 8px; }
+body.remote .att .chip { height: 34px; font-size: 14px; max-width: 100%; padding-left: 12px; border-radius: 10px; }
+body.remote .att .chip .x { width: 28px; height: 28px; font-size: 19px; }
+body.remote .note { padding: 0 12px 11px 14px; margin-top: -4px; white-space: normal; }
+
+/* footer */
+body.remote .foot { margin: 10px 0 0; height: 60px; padding: 0 8px 0 14px; }
+body.remote .foot .tok { width: auto; flex: 1; }
+body.remote .foot .tok > svg.i { width: 20px; height: 20px; margin-right: 10px; }
+body.remote .foot .lbl { font-size: 11px; }
+body.remote .foot .val { font-size: 13.5px; }
+body.remote .foot .mini { width: 100%; }
+body.remote .foot .eta { flex: none; height: 30px; padding: 0 10px 0 12px; gap: 6px; font-size: 13.5px; }
+body.remote .foot .eta svg.i { width: 16px; height: 16px; }
+body.remote .foot .gear { width: 38px; height: 38px; }
+body.remote .wrapbtn { width: 42px; height: 42px; margin-left: 8px; }
+
+/* menus, dialogs, notices */
+body.remote .menu .mi { padding: 11px 12px; font-size: 15px; }
+body.remote .overlay { position: fixed; border-radius: 0; padding: calc(env(safe-area-inset-top) + 14px) 10px 14px; }
+body.remote .field input, body.remote .field textarea, body.remote .field select,
+body.remote .mailbox .cmd input { font-size: 16px; }
+body.remote .pbtn { height: 40px; }
+body.remote .toast { position: fixed; bottom: calc(env(safe-area-inset-bottom) + 84px); max-width: 88%; font-size: 14px; }
+body.remote .offbar { position: fixed; z-index: 60; left: 10px; right: 10px; top: calc(env(safe-area-inset-top) + 6px);
+  padding: 9px 12px; border-radius: 11px; text-align: center; font-size: 13.5px; color: #fff;
+  background: rgba(200, 70, 62, 0.95); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); }
+
+/* what only works on the Mac (open the folder, bring the terminal forward) is not shown */
+body.remote [data-a=folder], body.remote [data-a=review] { display: none; }
+body.remote .k-needs .top, body.remote .k-completed .top { padding-right: 44px; }
+
+/* holding a card's microphone in the iPhone app: no scrolling, no text selection, no callout */
+body.remote button { touch-action: manipulation; }
+body.native .cb.mic { touch-action: none; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+body.native .setrow .pbtn { height: 36px; }
+
+/* the settings on the phone: the language row may wrap under its label */
+body.remote .setrow { flex-wrap: wrap; }
+/* a switch stays on the right of its words, however long the hint under them */
+body.remote .setrow:has(> .sw) { flex-wrap: nowrap; }
+body.remote .setrow:has(> .sw) > span { flex: 1; }
+body.remote .setrow > .sw { flex: none; }
+body.remote .seg button { padding: 7px 12px; font-size: 13.5px; }
+
+/* work log: thumb-sized lines, 16 px boxes so Safari does not zoom in */
+body.remote .tlsel { height: 40px; font-size: 16px; }
+body.remote .tlbar { background: linear-gradient(180deg, #1f2026 75%, rgba(31, 32, 38, 0)); }
+body.remote .tlbody { font-size: 14px; }
+body.remote .tl-tool { padding: 5px 6px; font-size: 12.5px; }
+body.remote .tl-in, body.remote .tl-res { max-height: 300px; font-size: 12px; }
+body.remote .tlr { width: 44px; height: 36px; font-size: 18px; }
+body.remote .tlnote { height: 36px; font-size: 16px; }
+body.remote .panelhead .tlseg button { padding: 6px 12px; font-size: 13.5px; }
+
+/* six header buttons leave no room for the name on a phone: the logo stays, the words go
+   (they ran under the buttons once mail was on) */
+body.remote .hbtn { width: 36px; }
+@media (max-width: 520px) { body.remote .brand > b, body.remote .brand > span { display: none; } }
+body.remote .arsearch { height: 38px; font-size: 16px; }
+body.remote .abtn { height: 34px; padding: 0 12px; font-size: 13px; }
+body.remote .arc-head b { font-size: 15px; }
+body.remote .settabs button { padding: 8px 6px; font-size: 13px; }
+body.remote .faq summary { padding: 12px 32px 12px 13px; font-size: 14px; }
+body.remote .faq p { font-size: 13.5px; }
+@media (max-width: 400px) { body.remote .abfeat { grid-template-columns: 1fr; } }

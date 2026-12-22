@@ -1,0 +1,698 @@
+#!/usr/bin/python3 -I
+"""ct-setup: connects Claude Tasks to Claude Code and to the editors.
+
+  ct-setup status    [--json]
+  ct-setup install   [--json] [--ctask-rule]
+  ct-setup uninstall [--json]
+
+install adds to ~/.claude/settings.json one hook entry per event the hook
+handles, and the Claude Tasks status line when no status line is set; it backs
+the file up first (settings.json.bak-<date>-<time>) and leaves every other
+setting and hook alone. It installs the bridge extension into each of VS Code,
+Cursor and Windsurf that is found. With --ctask-rule it also adds a short rule
+to ~/.claude/CLAUDE.md, between claude-tasks markers, asking Claude to report
+multi-step work with ctask (CLAUDE.md is backed up first the same way). Running
+it twice changes nothing. A file that is read-only, unreadable or not UTF-8, and
+markers that do not pair up, are reported and left as they are.
+uninstall removes exactly those things and nothing else.
+
+status only reads files (the app runs it every minute): it finds the bridge in
+the editors' extension folders instead of asking the editors.
+
+--json prints {"ok": bool, "items": [{"id", "ok", "detail"}]} with the items
+hooks, statusline, bridge-vscode, bridge-cursor, bridge-windsurf, ctask-rule.
+"ok" is the hooks item for status, and "no step failed" for install and
+uninstall (a missing editor is not a failure). With --json the exit code is 0
+whenever the JSON is printed; without it, 1 when "ok" is false.
+
+The code dir is the folder above bin/; the data dir is CLAUDE_TASKS_HOME, else
+~/.claude-tasks. CT_SETUP_APP_DIRS (folders separated by ":") replaces
+/Applications and ~/Applications where the editors are looked for; the tests
+use it.
+"""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOME = os.path.expanduser("~")
+DATA = os.environ.get("CLAUDE_TASKS_HOME") or os.path.join(HOME, ".claude-tasks")
+CLAUDE_DIR = os.path.join(HOME, ".claude")
+SETTINGS = os.path.join(CLAUDE_DIR, "settings.json")
+CLAUDE_MD = os.path.join(CLAUDE_DIR, "CLAUDE.md")
+HOOK = os.path.join(CODE, "hook.py")
+STATUSLINE = os.path.join(CODE, "bin", "statusline")
+CTASK = os.path.join(CODE, "bin", "ctask")
+
+# Every event hook.py handles, all real Claude Code hook events
+# (https://code.claude.com/docs/en/hooks; Interrupt since v2.1.335), with the
+# matcher and whether the hook runs in the background. Nothing waits for a
+# background hook. PreToolUse stays in the foreground because the subagent ctask
+# guard has to be recorded before the command runs (see hooklib.note_ctask);
+# its matcher keeps every other tool from waiting for it. The other tool events
+# match every tool.
+PRE_MATCHER = "Bash|AskUserQuestion|Agent"
+EVENTS = (
+    # event, matcher, in the background
+    ("SessionStart", None, False),
+    ("UserPromptSubmit", None, False),
+    ("PreToolUse", PRE_MATCHER, False),
+    ("PermissionRequest", "*", True),
+    ("PostToolUse", "*", True),
+    ("PostToolUseFailure", "*", True),
+    ("PermissionDenied", "*", True),
+    ("Notification", None, True),
+    ("SubagentStop", None, True),
+    ("Stop", None, False),
+    ("StopFailure", None, False),
+    ("Interrupt", None, False),
+    ("SessionEnd", None, False),
+)
+HOOK_TIMEOUT = 10        # seconds; the hook takes a few hundredths
+
+EDITORS = (
+    # item id, name, command-line tool, the same tool inside the app bundle,
+    # the folders in ~ that hold the editor's extensions
+    ("bridge-vscode", "VS Code", "code", "Visual Studio Code.app/Contents/Resources/app/bin/code",
+     (".vscode", ".vscode-insiders", ".vscode-oss")),
+    ("bridge-cursor", "Cursor", "cursor", "Cursor.app/Contents/Resources/app/bin/cursor", (".cursor",)),
+    ("bridge-windsurf", "Windsurf", "windsurf", "Windsurf.app/Contents/Resources/app/bin/windsurf",
+     (".windsurf", ".windsurf-next")),
+)
+RULE_BEGIN = "<!-- claude-tasks:begin -->"
+RULE_END = "<!-- claude-tasks:end -->"
+
+
+def shell_quote(path):
+    """A path in double quotes for the command line Claude Code runs with sh."""
+    for ch in ("\\", '"', "$", "`"):
+        path = path.replace(ch, "\\" + ch)
+    return '"%s"' % path
+
+
+def tilde(path):
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
+
+
+HOOK_CMD = "LC_ALL=en_US.UTF-8 /usr/bin/python3 -I -S " + shell_quote(HOOK)
+STATUS_CMD = "LC_ALL=en_US.UTF-8 /usr/bin/python3 -I -S " + shell_quote(STATUSLINE)
+
+
+WORD_EDGE = "\"' \t\n;&|()"
+
+
+def runs(cmd, path):
+    """Whether a command line runs `path`, written out, with ~ or with $HOME.
+    The path must stand as a whole word: ~/.claude-tasks/bin/statusline-mine.sh
+    is not the status line."""
+    if not isinstance(cmd, str):
+        return False
+    for h in ("${HOME}", "$HOME", "~"):
+        cmd = cmd.replace(h + "/", HOME + "/")
+    cmd = cmd.replace("\\", "")
+    for p in {path, os.path.realpath(path)}:
+        i = cmd.find(p)
+        while i >= 0:
+            end = i + len(p)
+            if (i == 0 or cmd[i - 1] in WORD_EDGE) and (end == len(cmd) or cmd[end] in WORD_EDGE):
+                return True
+            i = cmd.find(p, i + 1)
+    return False
+
+
+def item(id_, ok, detail, error=False):
+    return {"id": id_, "ok": bool(ok), "detail": detail, "_error": error}
+
+
+# ------------------------------------------------------------------ settings.json
+
+class BadSettings(Exception):
+    pass
+
+
+def read_settings():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return {}
+    except UnicodeDecodeError:
+        raise BadSettings("~/.claude/settings.json is not UTF-8 text, so it was left as it is")
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except ValueError:
+        raise BadSettings("~/.claude/settings.json is not valid JSON, so it was left as it is")
+    if not isinstance(data, dict):
+        raise BadSettings("~/.claude/settings.json is not a JSON object, so it was left as it is")
+    return data
+
+
+class ReadOnly(Exception):
+    pass
+
+
+def check_writable(path):
+    """Refuse a file its owner made read-only: replacing it through a rename
+    would succeed anyway, as the folder is writable."""
+    target = os.path.realpath(path)
+    if os.path.exists(target) and not os.access(target, os.W_OK):
+        raise ReadOnly(target)
+
+
+def back_up(path):
+    """path.bak-<date>-<time>, a copy of the file as it was."""
+    if not os.path.exists(path):
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    bak, n = "%s.bak-%s" % (path, stamp), 1
+    while os.path.exists(bak):
+        n += 1
+        bak = "%s.bak-%s-%d" % (path, stamp, n)
+    shutil.copy2(path, bak)
+
+
+def write_settings(data):
+    """Back the file up, then replace it atomically (through a link, if it is one)."""
+    check_writable(SETTINGS)
+    os.makedirs(CLAUDE_DIR, exist_ok=True)
+    back_up(SETTINGS)
+    replace(os.path.realpath(SETTINGS), json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def replace(target, text):
+    """Write atomically, keeping the file's permissions (settings.json may be
+    0600). The temporary file has those permissions from the moment it exists,
+    and is removed when anything fails."""
+    try:
+        mode, existed = stat.S_IMODE(os.stat(target).st_mode), True
+    except FileNotFoundError:
+        mode, existed = 0o644, False
+    tmp = "%s.%s.tmp" % (target, os.urandom(6).hex())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            if existed:
+                os.fchmod(f.fileno(), mode)      # exactly the old permissions, whatever the umask
+            f.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def our_hooks(groups):
+    """[(group, hook)] for every hook entry in an event's list that runs hook.py."""
+    out = []
+    for g in groups if isinstance(groups, list) else []:
+        if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+            for h in g["hooks"]:
+                if isinstance(h, dict) and runs(h.get("command"), HOOK):
+                    out.append((g, h))
+    return out
+
+
+def open_matcher(group):
+    """Whether a group's matcher lets every tool or notification through."""
+    return group.get("matcher") in (None, "", "*")
+
+
+def tool_set(matcher):
+    """The tools a matcher names: "Bash|AskUserQuestion" and "AskUserQuestion, Bash"
+    are the same; an empty matcher or * is every tool."""
+    if matcher in (None, "", "*"):
+        return {"*"}
+    return {t.strip() for t in str(matcher).replace(",", "|").split("|") if t.strip()}
+
+
+def matcher_ok(group, matcher):
+    """Whether a group's matcher is the one our entry needs for its event."""
+    if matcher in (None, "*"):
+        return open_matcher(group)
+    return tool_set(group.get("matcher")) == tool_set(matcher)
+
+
+def in_background(hook):
+    return hook.get("async") is True or hook.get("asyncRewake") is True
+
+
+def hooks_state(data):
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    missing, old, extra, narrow, pre = [], [], [], [], None
+    for event, matcher, _ in EVENTS:
+        found = our_hooks(hooks.get(event))
+        if not found:
+            missing.append(event)
+            continue
+        group, first = found[0]
+        if first.get("command") != HOOK_CMD:
+            old.append(event)
+        if len(found) > 1:
+            extra.append(event)
+        if event == "PreToolUse":
+            if not matcher_ok(group, matcher) or in_background(first):
+                pre = "PreToolUse has to match %s and run in the foreground (it has %s%s)" % (
+                    matcher, json.dumps(group.get("matcher", "")) if group.get("matcher") else "no matcher",
+                    ", in the background" if in_background(first) else "")
+        elif not matcher_ok(group, matcher):
+            narrow.append(event)
+    return missing, old, extra, narrow, pre
+
+
+def hooks_item(data):
+    missing, old, extra, narrow, pre = hooks_state(data)
+    if not (missing or old or extra or narrow or pre):
+        return item("hooks", True, "Connected to Claude Code: %d events" % len(EVENTS))
+    if len(missing) == len(EVENTS):
+        return item("hooks", False, "Not connected to Claude Code")
+    parts = []
+    if missing:
+        parts.append("missing for " + ", ".join(missing))
+    if old:
+        parts.append("an older command on " + ", ".join(old))
+    if extra:
+        parts.append("more than one entry on " + ", ".join(extra))
+    if narrow:
+        parts.append("limited by a matcher on " + ", ".join(narrow))
+    if pre:
+        parts.append(pre)
+    return item("hooks", False, "Not fully connected: " + "; ".join(parts))
+
+
+def check_shape(data):
+    """Refuse to edit a hooks section Claude Code itself would not accept."""
+    hooks = data.get("hooks")
+    if hooks is None:
+        return
+    if not isinstance(hooks, dict) or not all(
+            isinstance(v, list) and all(isinstance(g, dict) and isinstance(g.get("hooks", []), list) for g in v)
+            for v in hooks.values()):
+        raise BadSettings("The hooks section of ~/.claude/settings.json has an unexpected shape, so it was left as it is")
+
+
+def without_emptied(groups, emptied):
+    """The groups, less those that held only our entries."""
+    return [g for g in groups if not (id(g) in emptied and not g.get("hooks"))]
+
+
+def install_hooks(data):
+    check_shape(data)
+    if data.get("hooks") is None:
+        data["hooks"] = {}
+    hooks = data["hooks"]
+    for event, matcher, background in EVENTS:
+        groups = hooks.setdefault(event, [])
+        found = our_hooks(groups)
+        if not found:
+            h = {"type": "command", "command": HOOK_CMD, "timeout": HOOK_TIMEOUT}
+            if background:
+                h["async"] = True
+            groups.append({"matcher": matcher, "hooks": [h]} if matcher else {"hooks": [h]})
+            continue
+        group, first = found[0]
+        first["command"] = HOOK_CMD              # the user's other keys (timeout, async) stay,
+        if event == "PreToolUse":                # except that PreToolUse must run in the foreground
+            first.pop("async", None)
+            first.pop("asyncRewake", None)
+        elif background and "async" not in first:
+            first["async"] = True                # written before tool events ran in the background
+        emptied = set()
+        if not matcher_ok(group, matcher):
+            if len(group["hooks"]) == 1:
+                if matcher:
+                    group["matcher"] = matcher
+                else:
+                    group.pop("matcher")
+            else:                                # shared with the user's hooks: move ours out
+                group["hooks"].remove(first)
+                g = {"matcher": matcher, "hooks": [first]} if matcher else {"hooks": [first]}
+                groups.append(g)
+        for g, h in found[1:]:                   # a second entry would count every turn twice
+            g["hooks"].remove(h)
+            emptied.add(id(g))
+        hooks[event] = without_emptied(groups, emptied)
+
+
+def uninstall_hooks(data):
+    check_shape(data)
+    hooks = data.get("hooks")
+    if not hooks:
+        return
+    for event in list(hooks):
+        groups = hooks[event]
+        found = our_hooks(groups)
+        if not found:
+            continue
+        emptied = set()
+        for g, h in found:
+            g["hooks"].remove(h)
+            emptied.add(id(g))
+        groups = without_emptied(groups, emptied)
+        if groups:
+            hooks[event] = groups
+        else:
+            del hooks[event]
+    if not hooks:
+        del data["hooks"]
+
+
+def status_line_item(data):
+    sl = data.get("statusLine")
+    if isinstance(sl, dict) and runs(sl.get("command"), STATUSLINE):
+        return item("statusline", True, "The Claude Tasks status line is set")
+    if sl:
+        # someone else's status line: it may write the files the app reads
+        d = os.path.join(DATA, "statusline")
+        try:
+            fresh = any(time.time() - os.path.getmtime(os.path.join(d, n)) < 7 * 86400
+                        for n in os.listdir(d) if n.endswith(".json"))
+        except OSError:
+            fresh = False
+        if fresh:
+            return item("statusline", True, "Your own status line is set and left as it is; it writes "
+                                            "the session data Claude Tasks reads")
+        return item("statusline", False, "Your own status line is set and was left as it is, so cards "
+                                         "show no session name, cost or context")
+    return item("statusline", False, "No status line, so cards show no session name, cost or context")
+
+
+def install_status_line(data):
+    sl = data.get("statusLine")
+    if isinstance(sl, dict) and runs(sl.get("command"), STATUSLINE):
+        sl["command"] = STATUS_CMD
+    elif not sl:
+        data["statusLine"] = {"type": "command", "command": STATUS_CMD, "padding": 0}
+
+
+def uninstall_status_line(data):
+    sl = data.get("statusLine")
+    if isinstance(sl, dict) and runs(sl.get("command"), STATUSLINE):
+        del data["statusLine"]
+
+
+# ------------------------------------------------------------------ editors
+
+def app_dirs():
+    if os.environ.get("CT_SETUP_APP_DIRS") is not None:
+        return [d for d in os.environ["CT_SETUP_APP_DIRS"].split(":") if d]
+    return ["/Applications", os.path.join(HOME, "Applications")]
+
+
+def find_cli(tool, inside):
+    path = shutil.which(tool)
+    if path:
+        return path
+    for d in app_dirs():
+        cand = os.path.join(d, inside)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def ext_id():
+    with open(os.path.join(CODE, "vscode-ext", "package.json"), encoding="utf-8") as f:
+        pkg = json.load(f)
+    return ("%s.%s" % (pkg["publisher"], pkg["name"])).lower()
+
+
+def has_extension(cli, ext):
+    p = subprocess.run([cli, "--list-extensions"], capture_output=True, text=True, timeout=60)
+    return ext in [l.strip().lower() for l in p.stdout.splitlines()]
+
+
+def ext_folder(dirs, ext):
+    """Whether an editor has the extension, from its extension folders
+    (~/.vscode/extensions/local.claude-tasks-bridge-1.1.0 and the like): asking
+    the editor's command-line tool takes seconds. A folder the editor marked as
+    removed (listed in .obsolete) does not count."""
+    for d in dirs:
+        base = os.path.join(HOME, d, "extensions")
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        try:
+            with open(os.path.join(base, ".obsolete"), encoding="utf-8") as f:
+                gone = json.load(f)
+        except (OSError, ValueError):
+            gone = {}
+        gone = gone if isinstance(gone, dict) else {}
+        for n in names:
+            low = n.lower()
+            if low.startswith(ext + "-") and low[len(ext) + 1:][:1].isdigit() and not gone.get(n) \
+                    and os.path.isdir(os.path.join(base, n)):
+                return True
+    return False
+
+
+def bridge_items(op):
+    out, vsix, tmpdir = [], None, None
+    try:
+        ext = ext_id()
+    except Exception as e:
+        return [item(i, False, "The extension's package.json cannot be read: %s" % e, True) for i, *_ in EDITORS]
+    try:
+        for id_, name, tool, inside, dirs in EDITORS:
+            cli = find_cli(tool, inside)
+            if not cli:
+                out.append(item(id_, op == "uninstall", "%s not found" % name + (", nothing to remove" if op == "uninstall" else "")))
+                continue
+            try:
+                if op == "status":
+                    installed = ext_folder(dirs, ext)
+                    out.append(item(id_, installed, "Installed in %s" % name if installed else "Not installed in %s" % name))
+                elif op == "install":
+                    installed = ext_folder(dirs, ext)
+                    if vsix is None:
+                        tmpdir = tempfile.mkdtemp(prefix="ct-setup-")
+                        p = subprocess.run(["/usr/bin/python3", "-I", os.path.join(CODE, "vscode-ext", "pack.py"),
+                                            "--build-only", "--out", os.path.join(tmpdir, "claude-tasks-bridge.vsix")],
+                                           capture_output=True, text=True, timeout=60)
+                        if p.returncode != 0:
+                            raise RuntimeError("packing the extension failed: " + (p.stderr or p.stdout).strip()[-200:])
+                        vsix = p.stdout.strip().splitlines()[-1]
+                    p = subprocess.run([cli, "--install-extension", vsix, "--force"], capture_output=True, text=True,
+                                       timeout=120)
+                    if p.returncode != 0:
+                        raise RuntimeError((p.stderr or p.stdout).strip()[-200:] or "exit code %d" % p.returncode)
+                    out.append(item(id_, True, "Installed in %s; it starts the next time %s opens a window"
+                                    % (name, name) if not installed else "Installed in %s (updated)" % name))
+                else:
+                    if has_extension(cli, ext):
+                        p = subprocess.run([cli, "--uninstall-extension", ext], capture_output=True, text=True,
+                                           timeout=120)
+                        if p.returncode != 0:
+                            raise RuntimeError((p.stderr or p.stdout).strip()[-200:] or "exit code %d" % p.returncode)
+                        out.append(item(id_, True, "Removed from %s" % name))
+                    else:
+                        out.append(item(id_, True, "Not installed in %s, nothing to remove" % name))
+            except Exception as e:
+                out.append(item(id_, False, "%s: %s" % (name, e), True))
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    return out
+
+
+# ------------------------------------------------------------------ CLAUDE.md rule
+
+def rule_text():
+    ctask = tilde(CTASK)
+    if " " in ctask:
+        ctask = shell_quote(CTASK)
+    return "\n".join([
+        RULE_BEGIN,
+        "## Claude Tasks",
+        "",
+        "When a request takes more than one step, show its plan in the Claude Tasks app with `%s`:" % ctask,
+        "",
+        '- at the start: `ctask plan -r "<the request, short>" "<step 1>" "<step 2>" ...`',
+        "- after each finished step: `ctask next`",
+        "- at the end: `ctask finish`",
+        "",
+        "Skip it for one-line answers and plain questions.",
+        RULE_END,
+    ])
+
+
+class BadRule(Exception):
+    pass
+
+
+def read_md():
+    """CLAUDE.md's text, or None when there is none. OSError and
+    UnicodeDecodeError when it cannot be read as UTF-8 text."""
+    try:
+        with open(CLAUDE_MD, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def rule_span(text):
+    """Where the rule is, or None. Only one begin marker followed by one end
+    marker is ours to change: with a marker missing, doubled or out of order, a
+    guess could take the user's own text with it."""
+    if not text:
+        return None
+    nb, ne = text.count(RULE_BEGIN), text.count(RULE_END)
+    if not nb and not ne:
+        return None
+    i, j = text.find(RULE_BEGIN), text.find(RULE_END)
+    if nb != 1 or ne != 1 or j < i:
+        raise BadRule()
+    return i, j + len(RULE_END)
+
+
+def write_md(text):
+    """Back CLAUDE.md up, then replace it (text None: remove it)."""
+    check_writable(CLAUDE_MD)
+    os.makedirs(CLAUDE_DIR, exist_ok=True)
+    target = os.path.realpath(CLAUDE_MD)
+    back_up(target)
+    if text is None:
+        os.remove(target)
+    else:
+        replace(target, text)
+
+
+def rule_item(op, wanted):
+    changes = op == "uninstall" or (op == "install" and wanted)
+    try:
+        text = read_md()
+        span = rule_span(text)
+    except UnicodeDecodeError:
+        return item("ctask-rule", False, "~/.claude/CLAUDE.md is not UTF-8 text, so it was left as it is", changes)
+    except OSError as e:
+        return item("ctask-rule", False, "~/.claude/CLAUDE.md cannot be read (%s), so it was left as it is"
+                    % (e.strerror or e), changes)
+    except BadRule:
+        return item("ctask-rule", False, "The claude-tasks markers in ~/.claude/CLAUDE.md do not pair up, so it "
+                                         "was left as it is; fix or remove them by hand", changes)
+    try:
+        return rule_change(op, wanted, text, span)
+    except ReadOnly:
+        return item("ctask-rule", False, "~/.claude/CLAUDE.md is read-only, so it was left as it is", True)
+    except OSError as e:
+        return item("ctask-rule", False, "~/.claude/CLAUDE.md cannot be written (%s)" % (e.strerror or e), True)
+
+
+def rule_change(op, wanted, text, span):
+    if op == "status" or (op == "install" and not wanted):
+        if span:
+            return item("ctask-rule", True, "The ctask rule is in ~/.claude/CLAUDE.md")
+        return item("ctask-rule", False, "The ctask rule is not in ~/.claude/CLAUDE.md (optional)")
+    if op == "install":
+        rule = rule_text()
+        if span:
+            if text[span[0]:span[1]] == rule:
+                return item("ctask-rule", True, "The ctask rule is in ~/.claude/CLAUDE.md")
+            new = text[:span[0]] + rule + text[span[1]:]
+        elif text and text.strip():
+            new = text.rstrip("\n") + "\n\n" + rule + "\n"
+        else:
+            new = rule + "\n"
+        write_md(new)
+        return item("ctask-rule", True, "Added the ctask rule to ~/.claude/CLAUDE.md")
+    if not span:
+        return item("ctask-rule", True, "No ctask rule in ~/.claude/CLAUDE.md, nothing to remove")
+    before, after = text[:span[0]], text[span[1]:]
+    if after.startswith("\n"):
+        after = after[1:]
+    if after.strip():
+        new = before + after                  # the rule was moved up: take out its lines only
+    else:
+        new = before.rstrip("\n") + "\n" if before.strip() else ""   # undo the blank line install added
+    write_md(new if new.strip() else None)
+    return item("ctask-rule", True, "Removed the ctask rule from ~/.claude/CLAUDE.md")
+
+
+# ------------------------------------------------------------------ commands
+
+def settings_items(op):
+    try:
+        data = read_settings()
+    except BadSettings as e:
+        return [item("hooks", False, str(e), True), item("statusline", False, str(e), True)]
+    except OSError as e:
+        return [item("hooks", False, "~/.claude/settings.json cannot be read: %s" % e, True),
+                item("statusline", False, "~/.claude/settings.json cannot be read", True)]
+    if op == "status":
+        return [hooks_item(data), status_line_item(data)]
+    before = json.dumps(data, sort_keys=True)
+    had_hooks = any(our_hooks(g) for g in (data.get("hooks") or {}).values()) \
+        if isinstance(data.get("hooks"), dict) else False
+    had_line = isinstance(data.get("statusLine"), dict) and runs(data["statusLine"].get("command"), STATUSLINE)
+    try:
+        if op == "install":
+            install_hooks(data)
+            install_status_line(data)
+        else:
+            uninstall_hooks(data)
+            uninstall_status_line(data)
+    except BadSettings as e:
+        return [item("hooks", False, str(e), True), item("statusline", False, str(e), True)]
+    if json.dumps(data, sort_keys=True) != before:
+        try:
+            write_settings(data)
+        except ReadOnly:
+            msg = "~/.claude/settings.json is read-only, so it was left as it is"
+            return [item("hooks", False, msg, True), item("statusline", False, msg, True)]
+        except OSError as e:
+            return [item("hooks", False, "~/.claude/settings.json cannot be written: %s" % e, True),
+                    item("statusline", False, "~/.claude/settings.json cannot be written", True)]
+    if op == "install":
+        return [hooks_item(data), status_line_item(data)]
+    return [item("hooks", True, "Removed from Claude Code" if had_hooks else "Not connected, nothing to remove"),
+            item("statusline", True, "Removed the Claude Tasks status line" if had_line
+                 else "No Claude Tasks status line, nothing to remove")]
+
+
+def main(argv):
+    as_json = "--json" in argv
+    cmds = [a for a in argv if not a.startswith("--")]
+    op = cmds[0] if cmds else ""
+    if op not in ("status", "install", "uninstall"):
+        sys.stderr.write(__doc__)
+        return 2
+    items = []
+    for part, ids in ((lambda: settings_items(op), ("hooks", "statusline")),
+                      (lambda: bridge_items(op), [e[0] for e in EDITORS]),
+                      (lambda: [rule_item(op, "--ctask-rule" in argv)], ("ctask-rule",))):
+        try:
+            items += part()
+        except Exception as e:      # one broken part does not hide the others
+            items += [item(i, False, "ct-setup failed: %s" % e, True) for i in ids]
+    if op == "status":
+        ok = items[0]["ok"]
+    elif op == "install":
+        ok = items[0]["ok"] and not any(x["_error"] for x in items)
+    else:
+        ok = not any(x["_error"] for x in items)
+    for x in items:
+        del x["_error"]
+    if as_json:
+        print(json.dumps({"ok": ok, "items": items}, ensure_ascii=False))
+    else:
+        for x in items:
+            print("%-4s %-16s %s" % ("ok" if x["ok"] else "--", x["id"], x["detail"]))
+        print("ok" if ok else "not ok")
+    return 0 if ok or as_json else 1     # with --json the answer is the JSON
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:
+        print(json.dumps({"ok": False, "items": [{"id": "hooks", "ok": False, "detail": "ct-setup failed: %s" % e}]}))
+        sys.exit(1)

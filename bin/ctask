@@ -1,0 +1,232 @@
+#!/usr/bin/env -S LC_ALL=en_US.UTF-8 /usr/bin/python3 -I
+"""ctask: lets a Claude Code session show its plan and progress in the Claude Tasks app.
+
+  ctask plan -r "the user's request, short" "step 1" "step 2" ...
+                          a new list of steps for the current request; step 1 starts
+  ctask next              the current step is done, the next one starts
+  ctask check N           step N is done
+  ctask doing N           step N is in progress
+  ctask add "step" ...    more steps for the current request
+  ctask finish            every step of the current request is done
+
+  ctask progress 3/10 "Scene generation" ["Creating video"]
+  ctask progress done
+  ctask stage "Checking the build"
+
+Claude Code gives every command it runs the session id in CLAUDE_CODE_SESSION_ID.
+Plans go to <data dir>/plans/<id>.json, progress to <data dir>/progress/<id>.json;
+the data dir is CLAUDE_TASKS_HOME, else ~/.claude-tasks.
+"""
+import fcntl, json, os, re, sys, time
+
+ROOT = os.environ.get("CLAUDE_TASKS_HOME") or os.path.expanduser("~/.claude-tasks")
+KEEP = 15            # requests kept per session
+SUB_TTL = 120        # seconds a subagent's ctask call stays on record (hooklib.CTASK_SUB_TTL)
+SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def load(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # a lone surrogate (a cut emoji, a bad byte in argv) cannot be written as UTF-8
+    text = SURROGATE.sub("\ufffd", json.dumps(obj, ensure_ascii=False))
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class Lock:
+    """One ctask at a time: parallel calls would read the same plan and lose steps."""
+
+    def __enter__(self):
+        d = os.path.join(ROOT, "plans")
+        os.makedirs(d, exist_ok=True)
+        self.f = open(os.path.join(d, ".lock"), "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def clip(s, n):
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# ------------------------------------------------------------------ progress
+def progress(sid, argv):
+    path = os.path.join(ROOT, "progress", sid + ".json")
+    cur = load(path, {})
+    now = time.time()
+    rec = {"t": now, "first": cur.get("first", now)}
+    if argv[0] == "stage":
+        rec.update(stage=clip(" ".join(argv[1:]), 80), done=cur.get("done"), total=cur.get("total"),
+                   detail=cur.get("detail"))
+    elif argv[1] == "done":
+        total = cur.get("total") or 1
+        rec.update(done=total, total=total, stage=cur.get("stage"), detail=cur.get("detail"),
+                   finished=True)
+    else:
+        m = re.match(r"^(\d+)\s*/\s*(\d+)$", argv[1])
+        if not m:
+            print("ctask: expected N/M, for example 3/10")
+            return 0
+        done, total = int(m.group(1)), max(1, int(m.group(2)))
+        if done == 0 or cur.get("total") != total:
+            rec["first"] = now                 # a new plan starts the clock again
+        rec.update(done=min(done, total), total=total,
+                   stage=clip(argv[2] if len(argv) > 2 else cur.get("stage") or "", 80),
+                   detail=clip(argv[3] if len(argv) > 3 else "", 80))
+    save(path, rec)
+    print("ok")
+    return 0
+
+
+# ------------------------------------------------------------------ plans
+def sync_progress(sid, req):
+    """The card's percent and time left come from the plan's steps."""
+    items = req["items"]
+    done = sum(1 for x in items if x["state"] == "done")
+    doing = next((x for x in items if x["state"] == "doing"), None)
+    rec = {"t": time.time(), "first": req["t"], "done": done, "total": max(1, len(items)),
+           "stage": clip(doing["text"] if doing else (items[-1]["text"] if items else ""), 80),
+           "detail": ""}
+    if items and done == len(items):
+        rec["finished"] = True
+    save(os.path.join(ROOT, "progress", sid + ".json"), rec)
+
+
+def first_free(items, state="todo"):
+    return next((k for k, x in enumerate(items) if x["state"] == state), None)
+
+
+def plan(sid, cmd, args):
+    path = os.path.join(ROOT, "plans", sid + ".json")
+    data = load(path, {})
+    reqs = data.get("requests") or []
+    now = time.time()
+
+    if cmd == "plan":
+        ask = ""
+        if args[:1] in (["-r"], ["--request"]):
+            ask, args = (args[1] if len(args) > 1 else ""), args[2:]
+        if not ask:
+            ask = load(os.path.join(ROOT, "sessions", sid + ".json"), {}).get("prompt") or ""
+        steps = [clip(a, 120) for a in args if a.strip()]
+        if not steps:
+            print('ctask: give the steps, for example: ctask plan -r "Rename titles" "Add the button" "Test"')
+            return 0
+        items = [{"text": s, "state": "todo", "t": now} for s in steps]
+        items[0]["state"] = "doing"
+        reqs.append({"id": "r%d" % int(now * 1000), "t": now, "ask": clip(ask, 200),
+                     "items": items, "finished": None})
+        reqs = reqs[-KEEP:]
+    else:
+        if not reqs:
+            print('ctask: no plan yet, start one with: ctask plan -r "request" "step" ...')
+            return 0
+        req = reqs[-1]
+        items = req["items"]
+        if cmd == "next":
+            i = first_free(items, "doing")
+            if i is None:
+                i = next((k for k, x in enumerate(items) if x["state"] != "done"), None)
+            if i is not None:
+                items[i].update(state="done", t=now)
+                j = first_free(items)
+                if j is not None:
+                    items[j].update(state="doing", t=now)
+        elif cmd in ("check", "doing"):
+            try:
+                i = int(args[0]) - 1
+                assert 0 <= i < len(items)
+            except Exception:
+                print("ctask: give a step number from 1 to %d" % len(items))
+                return 0
+            if cmd == "doing":
+                for x in items:
+                    if x["state"] == "doing":
+                        x["state"] = "todo"
+            items[i].update(state="done" if cmd == "check" else "doing", t=now)
+            if cmd == "check" and first_free(items, "doing") is None:
+                j = first_free(items)
+                if j is not None:
+                    items[j].update(state="doing", t=now)
+        elif cmd == "add":
+            new = [{"text": clip(a, 120), "state": "todo", "t": now} for a in args if a.strip()]
+            items.extend(new)
+            if new and first_free(items, "doing") is None:
+                new[0]["state"] = "doing"
+        elif cmd == "finish":
+            for x in items:
+                if x["state"] != "done":
+                    x.update(state="done", t=now)
+        # finished only while every step is done: `doing 2` after `finish` reopens it
+        if items and all(x["state"] == "done" for x in items):
+            req["finished"] = req.get("finished") or now
+        else:
+            req["finished"] = None
+    save(path, {"t": now, "requests": reqs})
+    sync_progress(sid, reqs[-1])
+    print("ok")
+    return 0
+
+
+def from_subagent(sid, argv):
+    """True when the hook saw a subagent start this very ctask command.
+
+    Subagents run in the parent's session and get its CLAUDE_CODE_SESSION_ID, so
+    their plans would replace the parent's. Claude Code sets no variable that
+    tells them apart (CLAUDE_CODE_CHILD_SESSION is 1 in every Bash command), but
+    its PreToolUse event carries agent_id: hook.py records each subagent ctask
+    call in the session file, and drops the record when the call ends or is
+    denied, when the subagent stops, and when the main agent starts the same
+    command (a subagent call the user refused never ends)."""
+    st = load(os.path.join(ROOT, "sessions", sid + ".json"), {})
+    now = time.time()
+    for rec in st.get("ctask_sub") or []:
+        if isinstance(rec, dict) and rec.get("a") == argv and now - (rec.get("t") or 0) < SUB_TTL:
+            return True
+    return False
+
+
+def main(argv):
+    if os.environ.get("CLAUDE_TASKS_IGNORE"):
+        sys.stderr.write("ctask: ignored, this session runs in the background for Claude Tasks\n")
+        return 0
+    sid = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    if not sid:
+        print("ctask: not inside a Claude Code session (CLAUDE_CODE_SESSION_ID is empty)")
+        return 0
+    known = argv and (argv[0] in ("progress", "stage") and len(argv) >= 2 or
+                      argv[0] in ("plan", "next", "check", "doing", "add", "finish"))
+    if not known:
+        print(__doc__.strip())
+        return 0
+    if from_subagent(sid, argv):
+        sys.stderr.write("ctask: ignored, a subagent cannot change the main session's plan\n")
+        return 0
+    with Lock():
+        if argv[0] in ("progress", "stage"):
+            return progress(sid, argv)
+        return plan(sid, argv[0], argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

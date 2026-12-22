@@ -1,0 +1,32 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the Mac app
+        run: CT_NO_OPEN=1 app/build.sh
+      - name: Hook, ctask, setup, timeline and wrapup
+        run: |
+          for t in hook ctask setup timeline wrapup; do
+            echo "::group::test_$t.py"; /usr/bin/python3 -I tests/test_$t.py; echo "::endgroup::"
+          done
+      - name: Page logic (i18n, markdown, timeline, bridge)
+        run: for t in i18n md timeline bridge; do node tests/test_$t.js; done
+      - name: The board in headless Chrome
+        run: node tests/test_page.js
+      - name: iPhone pairing and Tailscale logic
+        run: ios/test.sh
+      - name: The real app in test mode
+        # needs a logged-in macOS session; hosted runners usually have one
+        continue-on-error: true
+        run: /usr/bin/python3 -I tests/test_app.py
